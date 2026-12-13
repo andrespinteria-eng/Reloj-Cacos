@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="manifest.json" />
+  <title>Temporizador 6m / 5m x 100</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: system-ui, -apple-system, Roboto, sans-serif;
+      user-select: none;
+    }
+
+    body {
+      background-color: #0f172a;
+      color: #f8fafc;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: center;
+      min-height: 100dvh;
+      padding: 24px 20px;
+      transition: background-color 0.4s ease;
+    }
+
+    body.phase-6 { background-color: #064e3b; }
+    body.phase-5 { background-color: #1e3a8a; }
+    body.finished { background-color: #4c1d95; }
+
+    .header { text-align: center; width: 100%; }
+
+    .cycle-badge {
+      display: inline-block;
+      background: rgba(255, 255, 255, 0.15);
+      padding: 8px 18px;
+      border-radius: 999px;
+      font-size: 1.1rem;
+      font-weight: 600;
+      letter-spacing: 0.5px;
+    }
+
+    .timer-container { text-align: center; margin: auto 0; }
+
+    .phase-label {
+      font-size: 1.5rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 2px;
+      margin-bottom: 12px;
+      color: #e2e8f0;
+    }
+
+    .time-display {
+      font-size: 5.5rem;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+      margin-bottom: 16px;
+    }
+
+    .progress-bar-bg {
+      width: 280px;
+      height: 10px;
+      background: rgba(255, 255, 255, 0.2);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 0 auto;
+    }
+
+    .progress-bar-fill {
+      height: 100%;
+      width: 100%;
+      background: #ffffff;
+      transition: width 0.25s linear;
+    }
+
+    .controls {
+      display: flex;
+      gap: 16px;
+      width: 100%;
+      max-width: 360px;
+    }
+
+    button {
+      flex: 1;
+      padding: 18px;
+      font-size: 1.15rem;
+      font-weight: 700;
+      border: none;
+      border-radius: 16px;
+      cursor: pointer;
+    }
+
+    button:active { transform: scale(0.97); }
+    .btn-primary { background-color: #ffffff; color: #0f172a; }
+    .btn-secondary { background-color: rgba(255, 255, 255, 0.18); color: #ffffff; }
+
+    .status-note {
+      font-size: 0.85rem;
+      color: rgba(255, 255, 255, 0.7);
+      text-align: center;
+      margin-top: 12px;
+    }
+  </style>
+</head>
+<body class="phase-6">
+
+  <div class="header">
+    <div class="cycle-badge" id="cycleText">Ciclo 1 de 100</div>
+  </div>
+
+  <div class="timer-container">
+    <div class="phase-label" id="phaseLabel">Fase 1 • 6 Minutos</div>
+    <div class="time-display" id="timeDisplay">06:00</div>
+    <div class="progress-bar-bg">
+      <div class="progress-bar-fill" id="progressFill"></div>
+    </div>
+  </div>
+
+  <div style="width: 100%; max-width: 360px;">
+    <div class="controls">
+      <button class="btn-primary" id="startPauseBtn">Iniciar</button>
+      <button class="btn-secondary" id="resetBtn">Reiniciar</button>
+    </div>
+    <div class="status-note" id="wakeLockStatus">Modo segundo plano y audio máximo activos</div>
+  </div>
+
+  <script>
+    const TOTAL_CYCLES = 100;
+    const PHASE_1_SECONDS = 6 * 60;
+    const PHASE_2_SECONDS = 5 * 60;
+
+    let currentCycle = 1;
+    let currentPhase = 1;
+    let remainingSeconds = PHASE_1_SECONDS;
+    let totalPhaseSeconds = PHASE_1_SECONDS;
+    let isRunning = false;
+    let isBeeping = false;
+    let beepTimeout = null;
+    let endTimestamp = null;
+    let wakeLock = null;
+    let audioCtx = null;
+    let keepAliveOsc = null;
+
+    const bodyEl = document.body;
+    const cycleTextEl = document.getElementById('cycleText');
+    const phaseLabelEl = document.getElementById('phaseLabel');
+    const timeDisplayEl = document.getElementById('timeDisplay');
+    const progressFillEl = document.getElementById('progressFill');
+    const startPauseBtn = document.getElementById('startPauseBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const wakeLockStatusEl = document.getElementById('wakeLockStatus');
+
+    const workerCode = `
+      let interval = null;
+      self.onmessage = function(e) {
+        if (e.data === 'start') {
+          if (interval) clearInterval(interval);
+          interval = setInterval(() => self.postMessage('tick'), 200);
+        } else if (e.data === 'stop') {
+          if (interval) clearInterval(interval);
+          interval = null;
+        }
+      };
+    `;
+    const timerWorker = new Worker(URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' })));
+
+    async function startAudioKeepAlive() {
+      try {
+        if (!audioCtx) {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (audioCtx.state === 'suspended') {
+          await audioCtx.resume();
+        }
+        if (!keepAliveOsc) {
+          keepAliveOsc = audioCtx.createOscillator();
+          const silentGain = audioCtx.createGain();
+          keepAliveOsc.frequency.value = 1;
+          silentGain.gain.value = 0.0001;
+          keepAliveOsc.connect(silentGain);
+          silentGain.connect(audioCtx.destination);
+          keepAliveOsc.start();
+        }
+        if ('mediaSession' in navigator) {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: 'Temporizador 6m / 5m',
+            artist: `Ciclo ${currentCycle} de ${TOTAL_CYCLES}`
+          });
+          navigator.mediaSession.playbackState = 'playing';
+        }
+      } catch (e) {}
+    }
+
+    function stopAudioKeepAlive() {
+      try {
+        if (keepAliveOsc) {
+          keepAliveOsc.stop();
+          keepAliveOsc.disconnect();
+          keepAliveOsc = null;
+        }
+        if ('mediaSession' in navigator) {
+          navigator.mediaSession.playbackState = 'paused';
+        }
+      } catch (e) {}
+    }
+
+    function playAlertSound(type) {
+      return new Promise(async (resolve) => {
+        const step = 0.24;
+        const duration = 0.17;
+        const totalMs = Math.round(((4 * step) + duration + 0.05) * 1000);
+
+        try {
+          if (!audioCtx) {
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+          }
+          if (audioCtx.state === 'suspended') {
+            await audioCtx.resume();
+          }
+
+          const compressor = audioCtx.createDynamicsCompressor();
+          compressor.threshold.setValueAtTime(-6, audioCtx.currentTime);
+          compressor.knee.setValueAtTime(10, audioCtx.currentTime);
+          compressor.ratio.setValueAtTime(16, audioCtx.currentTime);
+          compressor.attack.setValueAtTime(0.002, audioCtx.currentTime);
+          compressor.release.setValueAtTime(0.12, audioCtx.currentTime);
+          compressor.connect(audioCtx.destination);
+
+          const freqs = type === 'phase2'
+            ? [1800, 1800, 1800, 1800, 1400]
+            : type === 'finish'
+            ? [2000, 2200, 2400, 2600, 3000]
+            : [2400, 2400, 2400, 2400, 2800];
+
+          freqs.forEach((freq, idx) => {
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = 'square';
+            osc.frequency.value = freq;
+
+            const startTime = audioCtx.currentTime + idx * step;
+            gain.gain.setValueAtTime(1.0, startTime);
+            gain.gain.setValueAtTime(1.0, startTime + duration - 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
+
+            osc.connect(gain);
+            gain.connect(compressor);
+
+            osc.start(startTime);
+            osc.stop(startTime + duration + 0.01);
+          });
+        } catch (e) {}
+
+        if ('vibrate' in navigator) {
+          navigator.vibrate(
+            type === 'finish'
+              ? [400, 120, 400, 120, 400, 120, 400, 120, 800]
+              : [220, 80, 220, 80, 220, 80, 220, 80, 350]
+          );
+        }
+
+        beepTimeout = setTimeout(() => {
+          beepTimeout = null;
+          resolve();
+        }, totalMs);
+      });
+    }
+
+    async function requestWakeLock() {
+      try {
+        if ('wakeLock' in navigator) {
+          wakeLock = await navigator.wakeLock.request('screen');
+        }
+      } catch (err) {}
+    }
+
+    function releaseWakeLock() {
+      if (wakeLock !== null) {
+        wakeLock.release().then(() => { wakeLock = null; });
+      }
+    }
+
+    function formatTime(sec) {
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+
+    function updateUI() {
+      timeDisplayEl.textContent = formatTime(remainingSeconds);
+      const pct = (remainingSeconds / totalPhaseSeconds) * 100;
+      progressFillEl.style.width = `${pct}%`;
+
+      if (currentCycle > TOTAL_CYCLES) {
+        bodyEl.className = 'finished';
+        cycleTextEl.textContent = `¡Completado! (${TOTAL_CYCLES}/${TOTAL_CYCLES})`;
+        phaseLabelEl.textContent = 'Rutina Finalizada';
+        startPauseBtn.textContent = 'Iniciar';
+        return;
+      }
+
+      cycleTextEl.textContent = `Ciclo ${currentCycle} de ${TOTAL_CYCLES}`;
+      if (currentPhase === 1) {
+        bodyEl.className = 'phase-6';
+        phaseLabelEl.textContent = isBeeping ? '¡Prepárate! • Fase 1' : 'Fase 1 • 6 Minutos';
+      } else {
+        bodyEl.className = 'phase-5';
+        phaseLabelEl.textContent = isBeeping ? '¡Cambio! • Fase 2' : 'Fase 2 • 5 Minutos';
+      }
+    }
+
+    async function handlePhaseTransition() {
+      timerWorker.postMessage('stop');
+
+      if (currentPhase === 1) {
+        currentPhase = 2;
+        totalPhaseSeconds = PHASE_2_SECONDS;
+        remainingSeconds = PHASE_2_SECONDS;
+        isBeeping = true;
+        updateUI();
+
+        await playAlertSound('phase2');
+        if (!isRunning) return;
+
+        isBeeping = false;
+        endTimestamp = Date.now() + remainingSeconds * 1000;
+        updateUI();
+        timerWorker.postMessage('start');
+      } else {
+        if (currentCycle < TOTAL_CYCLES) {
+          currentCycle++;
+          currentPhase = 1;
+          totalPhaseSeconds = PHASE_1_SECONDS;
+          remainingSeconds = PHASE_1_SECONDS;
+          isBeeping = true;
+          updateUI();
+
+          await playAlertSound('phase1');
+          if (!isRunning) return;
+
+          isBeeping = false;
+          endTimestamp = Date.now() + remainingSeconds * 1000;
+          updateUI();
+          timerWorker.postMessage('start');
+        } else {
+          currentCycle = TOTAL_CYCLES + 1;
+          remainingSeconds = 0;
+          pauseTimer();
+          startPauseBtn.textContent = 'Iniciar';
+          updateUI();
+          await playAlertSound('finish');
+        }
+      }
+    }
+
+    timerWorker.onmessage = function() {
+      if (!isRunning || isBeeping) return;
+      const now = Date.now();
+      const diff = Math.ceil((endTimestamp - now) / 1000);
+
+      if (diff <= 0) {
+        handlePhaseTransition();
+      } else {
+        remainingSeconds = diff;
+        updateUI();
+      }
+    };
+
+    async function startTimer() {
+      if (currentCycle > TOTAL_CYCLES) {
+        resetTimer();
+      }
+      isRunning = true;
+      isBeeping = true;
+      startPauseBtn.textContent = 'Pausar';
+      await startAudioKeepAlive();
+      requestWakeLock();
+      updateUI();
+
+      await playAlertSound(currentPhase === 1 ? 'phase1' : 'phase2');
+      if (!isRunning) return;
+
+      isBeeping = false;
+      endTimestamp = Date.now() + remainingSeconds * 1000;
+      updateUI();
+      timerWorker.postMessage('start');
+    }
+
+    function pauseTimer() {
+      isRunning = false;
+      isBeeping = false;
+      startPauseBtn.textContent = 'Continuar';
+      timerWorker.postMessage('stop');
+      if (beepTimeout) {
+        clearTimeout(beepTimeout);
+        beepTimeout = null;
+      }
+      stopAudioKeepAlive();
+      releaseWakeLock();
+      updateUI();
+    }
+
+    function resetTimer() {
+      pauseTimer();
+      currentCycle = 1;
+      currentPhase = 1;
+      totalPhaseSeconds = PHASE_1_SECONDS;
+      remainingSeconds = PHASE_1_SECONDS;
+      startPauseBtn.textContent = 'Iniciar';
+      updateUI();
+    }
+
+    startPauseBtn.addEventListener('click', () => {
+      if (isRunning) {
+        pauseTimer();
+      } else {
+        startTimer();
+      }
+    });
+
+    resetBtn.addEventListener('click', resetTimer);
+
+    document.addEventListener('visibilitychange', () => {
+      if (isRunning && document.visibilityState === 'visible') {
+        requestWakeLock();
+        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+      }
+    });
+
+    updateUI();
+  </script>
+</body>
+</html>
